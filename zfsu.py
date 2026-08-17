@@ -60,6 +60,24 @@ def _snapshot(args):
                            dryRun=args.dry_run,
                            recursive=recursive)
 
+    # Child datasets that opted in with `snapshot = true` (their pool is
+    # snapshotted non-recursively, e.g. tank/foo under tank).
+    filesystems = zfs.GetFilesystems()
+    for path, section in config.items():
+        if path == '_default' or not section['snapshot'] or section['ignore']:
+            continue
+        if path not in filesystems:
+            syslog.syslog(
+                syslog.LOG_WARNING,
+                f'"{path}" has snapshot = true but is not a filesystem')
+            continue
+        syslog.syslog(syslog.LOG_INFO, f'Processing dataset "{path}"')
+        dt = datetime.now(timezone.utc)
+        snapshot_name = dt.strftime('shadow_copy-%Y.%m.%d-%H.%M.%S')
+        zfs.CreateSnapshot(path, snapshot_name,
+                           dryRun=args.dry_run,
+                           recursive=section['recursive'])
+
     def filter_snapshots(path):
         snapshots = zfs.GetSnapshots(path, prefix='shadow_copy')
 
@@ -70,10 +88,12 @@ def _snapshot(args):
                     f'Skipping "{path}"')
                 return
             _, obsoleteSnapshots = zfs.snapshot.FilterSnapshots(
-                snapshots, filters=config[path]['filters'])
+                snapshots, filters=config[path]['filters'],
+                discardOlder=config[path]['discard_older'])
         else:
             _, obsoleteSnapshots = zfs.snapshot.FilterSnapshots(
-                snapshots, filters=config['_default']['filters'])
+                snapshots, filters=config['_default']['filters'],
+                discardOlder=config['_default']['discard_older'])
 
         for snapshot in obsoleteSnapshots:
             zfs.DestroySnapshot(

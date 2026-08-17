@@ -168,6 +168,14 @@ def ParseConfiguration(configFile):
         # Must match the default config below
         section_config['recursive'] = result[section].get('recursive', True)
         section_config['ignore'] = result[section].get('ignore', False)
+        # Snapshot this dataset itself even though it is not a pool (for
+        # children of a pool that is snapshotted non-recursively).
+        section_config['snapshot'] = result[section].get('snapshot', False)
+        # Delete snapshots older than the last configured cutoff instead of
+        # keeping them (the default keeps them: "no policy set for very old
+        # snapshots").
+        section_config['discard_older'] = result[section].get(
+            'discard_older', False)
 
         result[section] = section_config
 
@@ -183,13 +191,19 @@ def GetDefaultConfiguration():
             "filters": __DEFAULT_FILTERS,
             "recursive": True,
             "ignore": False,
+            "snapshot": False,
+            "discard_older": False,
         }
     }
 
 
-def FilterSnapshots(snapshots, currentTime=None, filters=__DEFAULT_FILTERS):
+def FilterSnapshots(snapshots, currentTime=None, filters=__DEFAULT_FILTERS,
+                    discardOlder=False):
     """Filter snapshots and return a tuple of snapshots to keep and to
-       delete."""
+       delete.
+
+       Snapshots older than the last filter's cutoff are kept unless
+       ``discardOlder`` is set."""
 
     if currentTime is None:
         currentTime = datetime.datetime.now(datetime.timezone.utc)
@@ -224,9 +238,9 @@ def FilterSnapshots(snapshots, currentTime=None, filters=__DEFAULT_FILTERS):
         )
         toKeep.update(currentFilter.Apply(currentSnapshots))
 
-    # If some entries remain, we want to keep them, as they're even older
-    # and there was no policy set for very old snapshots
-    toKeep.update(remainingSnapshots)
+    # If some entries remain, we want to keep them unless discardOlder is set.
+    if not discardOlder:
+        toKeep.update(remainingSnapshots)
 
     toDelete = set(snapshots)
     toDelete.difference_update(toKeep)
