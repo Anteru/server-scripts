@@ -10,6 +10,7 @@ import mailbox
 import os
 import email
 import syslog
+import ssl
 
 __version__ = '1.0'
 
@@ -25,7 +26,8 @@ def Process(config):
         days=int(config["options"]["min_age"])
     )
 
-    conn = imaplib.IMAP4_SSL(config["mailbox"]["server"])
+    conn = imaplib.IMAP4_SSL(config["mailbox"]["server"],
+                             ssl_context=ssl.create_default_context())
     conn.login(config["mailbox"]["username"], config["mailbox"]["password"])
     _, _ = conn.list()
     conn.select()
