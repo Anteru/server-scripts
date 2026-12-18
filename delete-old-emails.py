@@ -29,7 +29,10 @@ def Process(config):
     conn = imaplib.IMAP4_SSL(config["mailbox"]["server"],
                              ssl_context=ssl.create_default_context())
     conn.login(config["mailbox"]["username"], config["mailbox"]["password"])
-    _, _ = conn.list()
+    _, capabilities = conn.capability()
+    if b"UIDPLUS" not in capabilities[0].upper().split():
+        conn.logout()
+        raise RuntimeError("Server must support UIDPLUS")
     conn.select()
 
     _, data = conn.uid(
@@ -57,12 +60,11 @@ def Process(config):
 
         for uid in uids:
             conn.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
-        conn.expunge()
+            conn.uid("EXPUNGE", uid)
         syslog.syslog("Deleted {} e-mails".format(len(uids)))
     else:
         syslog.syslog("No old e-mails found")
 
-    conn.unselect()
     conn.logout()
 
 

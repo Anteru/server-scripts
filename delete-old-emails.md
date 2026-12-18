@@ -1,7 +1,7 @@
 Delete-old-emails
 =================
 
-This script deletes old emails from an IMAP mailbox. Optionally, it can backup the emails before deleting them.
+This script deletes old emails from an IMAP mailbox. Optionally, it can backup the emails before deleting them. The server must support `UIDPLUS`.
 
 Configuration format
 --------------------
