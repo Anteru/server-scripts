@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import pathlib
 import fnmatch
+import signal
 
 try:
     import tomllib as toml
@@ -44,6 +45,20 @@ def _compute_checksum(path: pathlib.Path) -> bytes:
     return hasher.digest()
 
 
+def _copy_file(source_file: pathlib.Path,
+               destination_file: pathlib.Path):
+    """Copy to temporary file, then atomic swap so partial writes
+    never truncate the destination file."""
+    temp_file = destination_file.with_name(
+        destination_file.name + ".copy-tmp")
+
+    try:
+        shutil.copy(source_file, temp_file)
+        os.replace(temp_file, destination_file)
+    finally:
+        temp_file.unlink(missing_ok=True)
+
+
 def _backup_file(vm_name: str,
                  source_file: pathlib.Path,
                  destination_dir: pathlib.Path,
@@ -59,24 +74,40 @@ def _backup_file(vm_name: str,
         ),
     )
 
+    destination_file = destination_dir / source_file.name
+
     if skip_copy_if_same:
-        destination_file = destination_dir / source_file.name
         hash_file = destination_file.with_suffix('.hash')
 
         destination_hash = None
         if hash_file.exists():
             destination_hash = hash_file.read_bytes()
 
-        source_hash = _compute_checksum(f)
+        source_hash = _compute_checksum(source_file)
 
         if destination_hash != source_hash:
             syslog.syslog(syslog.LOG_INFO, 'Files changed, executing copy')
-            shutil.copy(source_file, destination_dir)
+            _copy_file(source_file, destination_file)
             hash_file.write_bytes(source_hash)
         else:
             syslog.syslog(syslog.LOG_INFO, 'No file changes, skipping copy')
     else:
-        shutil.copy(source_file, destination_dir)
+        _copy_file(source_file, destination_file)
+
+
+def _start_vm(domain: libvirt.virDomain) -> bool:
+    """Start a VM unless it's already running. Return `True` if the machine
+    started, `False` otherwise."""
+    try:
+        if not domain.isActive():
+            syslog.syslog(syslog.LOG_INFO, f"Starting VM: '{domain.name()}'")
+            domain.create()
+    except libvirt.libvirtError as e:
+        syslog.syslog(syslog.LOG_ERR,
+                      f"Failed to start VM: '{domain.name()}': {e}")
+        return False
+
+    return True
 
 
 def _shutdown_vm(name: str, timeout: int, domain: libvirt.virDomain) -> bool:
@@ -107,17 +138,21 @@ def _shutdown_vm(name: str, timeout: int, domain: libvirt.virDomain) -> bool:
     )
     return True
 
+
 def _ignore_vm(name: str, ignore_list: set[str], ignore_patterns: list[str]):
     if name.lower() in ignore_list:
         return True
     for pattern in ignore_patterns:
         if fnmatch.fnmatch(name.lower(), pattern):
             return True
-    
+
     return False
 
 
 if __name__ == "__main__":
+    # Force a clean shutdown instead of terminating instantly
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+
     parser = argparse.ArgumentParser()
     parser.add_argument('-c', '--config', type=argparse.FileType('rb'))
 
@@ -155,10 +190,12 @@ if __name__ == "__main__":
     domains = conn.listAllDomains()
     if domains is None:
         syslog.syslog(syslog.LOG_ERR, "Could not list domains")
+        sys.exit(1)
 
     # If _shutdown_vm fails, we put it here so we try to restart it eventually
     # (assuming it did shut down, just not within the timeout)
     timed_out_vms = []
+    failed = False
 
     for dom in domains:
         name: str = dom.name()
@@ -167,50 +204,51 @@ if __name__ == "__main__":
             syslog.syslog(syslog.LOG_INFO, f'Ignoring VM "{name}"')
             continue
 
-        backup_directory = backup_root / name.lower()
-        backup_directory.mkdir(exist_ok=True)
-
-        xml = dom.XMLDesc(0)
         restart_vm = False
 
-        root = ElementTree.fromstring(xml)
+        try:
+            backup_directory = backup_root / name.lower()
+            backup_directory.mkdir(exist_ok=True)
 
-        # If we skip storage, there's no point in shutting down the VM
-        if dom.isActive() and name.lower() not in skip_storage:
-            if _shutdown_vm(name, backup_timeout, dom):
+            xml = dom.XMLDesc(0)
+
+            root = ElementTree.fromstring(xml)
+
+            # If we skip storage, there's no point in shutting down the VM
+            if dom.isActive() and name.lower() not in skip_storage:
                 restart_vm = True
+                if not _shutdown_vm(name, backup_timeout, dom):
+                    timed_out_vms.append(dom)
+                    # Skip the rest of the processing here so we don't backup a
+                    # running disk
+                    continue
+
+            if name.lower() not in skip_storage:
+                files = _get_files_for_vm(root)
+                for f in files:
+                    _backup_file(name, f, backup_directory,
+                                 skip_copy_if_same=config['skip_copy_if_same'])
             else:
-                timed_out_vms.append(dom)
-                # Skip the rest of the processing here so we don't backup a
-                # running disk
-                continue
+                syslog.syslog(syslog.LOG_INFO,
+                              f'Skipping storage for VM "{name}"')
 
-        if name.lower() not in skip_storage:
-            files = _get_files_for_vm(root)
-            for f in files:
-                _backup_file(name, f, backup_directory,
-                             skip_copy_if_same=config['skip_copy_if_same'])
-        else:
-            syslog.syslog(syslog.LOG_INFO,
-                          f'Skipping storage for VM "{name}"')
-
-        syslog.syslog(
-            syslog.LOG_INFO,
-            'Backing up XML description for VM "{0}"'.format(name),
-        )
-        open(os.path.join(backup_directory, name + ".xml"), "w").write(xml)
-
-        if restart_vm:
-            syslog.syslog(syslog.LOG_INFO, 'Starting VM "{0}"'.format(name))
-            dom.create()
+            syslog.syslog(
+                syslog.LOG_INFO,
+                'Backing up XML description for VM "{0}"'.format(name),
+            )
+            open(os.path.join(backup_directory, name + ".xml"), "w").write(xml)
+        except Exception as e:
+            syslog.syslog(syslog.LOG_ERR,
+                          f"Error while backup up VM: '{dom.name()}': {e}")
+            failed = True
+        finally:
+            if restart_vm and not _start_vm(dom):
+                failed = True
 
     for dom in timed_out_vms:
-        if not dom.isActive():
-            syslog.syslog(
-                syslog.LOG_WARNING,
-                f"Starting VM which timed out during shutdown: {dom.name()}")
-            dom.create()
+        if not _start_vm(dom):
+            failed = True
 
     # So an error appears in the logs
-    if timed_out_vms:
+    if failed or timed_out_vms:
         sys.exit(1)
