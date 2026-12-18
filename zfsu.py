@@ -18,7 +18,7 @@ try:
 except ImportError:
     import tomli as toml
 
-__version__ = '1.0'
+__version__ = '1.1'
 
 
 def __safe_process_call(function, *args, **kwargs) -> bool:

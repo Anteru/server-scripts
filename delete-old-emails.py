@@ -12,7 +12,7 @@ import email
 import syslog
 import ssl
 
-__version__ = '1.0'
+__version__ = '1.1'
 
 
 def Process(config):
