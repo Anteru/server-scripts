@@ -20,4 +20,4 @@ path = /tank/mail/your-email_example_com/.backup/
 min_age = 28
 ```
 
-The `[backup]` block is optional. `Maildir` is the only supported backup type.
+The `[backup]` block is not optional. You have to specify the type to be either `Maildir` or `none` (`none` skips the backup, but still deletes old emails.)

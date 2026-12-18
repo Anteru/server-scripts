@@ -15,8 +15,10 @@ __version__ = '1.0'
 
 
 def Process(config):
-    if not os.path.exists(config["backup"]["path"]):
-        os.makedirs(config["backup"]["path"], exist_ok=True)
+    backup_type = config["backup"]["type"].strip().lower()
+    if backup_type not in {"maildir", "none"}:
+        raise ValueError(
+            f"Backup type must be `Maildir` or `none`, found: '{backup_type}'")
 
     processTime = datetime.now(timezone.utc)
     cutoffTime = processTime - timedelta(
@@ -34,7 +36,9 @@ def Process(config):
     if data != [b""]:
         uids = data[0].split()
         # Back them up first
-        if config["backup"]["type"] == "Maildir":
+        if backup_type == "maildir":
+            os.makedirs(config["backup"]["path"], exist_ok=True)
+
             md = mailbox.Maildir(config["backup"]["path"])
             md.lock()
             folder = md.add_folder(processTime.strftime("%d-%b-%Y-%H:%M:%S"))
@@ -56,18 +60,19 @@ def Process(config):
     else:
         syslog.syslog("No old e-mails found")
 
-    conn.close()
+    conn.unselect()
     conn.logout()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("-config", nargs="+", type=argparse.FileType("r"))
+    parser.add_argument("-config", nargs="+", required=True)
 
     args = parser.parse_args()
 
     for conf in args.config:
-        syslog.syslog("Processing configuration '{}'".format(conf.name))
+        syslog.syslog("Processing configuration '{}'".format(conf))
         cp = configparser.ConfigParser()
-        cp.read_string(conf.read())
-        Process(cp)
+        with open(conf) as file_handle:
+            cp.read_file(file_handle)
+            Process(cp)
