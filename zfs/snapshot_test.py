@@ -15,6 +15,7 @@ from .snapshot import (
 )
 
 import datetime
+import pytest
 
 
 def test_FilterSnapshotsYearly():
@@ -265,3 +266,23 @@ hourly = 2
                                      configuration['dozer']['filters'])
 
     assert tank_filtered == dozer_filtered
+
+
+def test_DiscardOlderRequiresFilters():
+    from io import BytesIO
+
+    configString = BytesIO(
+        """
+[tank]
+
+hourly = 2
+daily = 5
+
+[dozer]
+
+discard_older = yes
+""".encode('utf-8')
+    )
+
+    with pytest.raises(ValueError):
+        _ = ParseConfiguration(configString)

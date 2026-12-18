@@ -124,21 +124,24 @@ __DEFAULT_FILTERS = [
     (YearlyFilter(), datetime.timedelta.max),
 ]
 
+__FILTER_MAP = {
+    "all": PassthroughFilter,
+    "hourly": HourlyFilter,
+    "daily": DailyFilter,
+    "weekly": WeeklyFilter,
+    "monthly": MonthlyFilter,
+    "yearly": YearlyFilter,
+}
+
+__OPTIONS = {'recursive', 'ignore', 'snapshot', 'discard_older'}
+
 
 def __BuildFilters(s):
-    filters = {
-        "all": PassthroughFilter,
-        "hourly": HourlyFilter,
-        "daily": DailyFilter,
-        "weekly": WeeklyFilter,
-        "monthly": MonthlyFilter,
-        "yearly": YearlyFilter,
-    }
 
     result = []
     for filter_name, cutoff in s.items():
-        # TODO Remove, this is for back-compat
-        if filter_name not in filters:
+        # Skip everything that's not a filter
+        if filter_name not in __FILTER_MAP:
             continue
 
         if cutoff == 0 or cutoff == "disabled":
@@ -151,7 +154,7 @@ def __BuildFilters(s):
 
         result.append(
             (
-                filters[filter_name](),
+                __FILTER_MAP[filter_name](),
                 cutoff,
             )
         )
@@ -159,28 +162,46 @@ def __BuildFilters(s):
     return result
 
 
-def ParseConfiguration(configFile):
-    result = toml.load(configFile)
+def __ParseSection(name, section, default_filters):
+    unknown_options = section.keys() - __FILTER_MAP.keys() - __OPTIONS
+    if unknown_options:
+        raise ValueError(f"Cannot parse unknown options in '{name}': "
+                         + ", ".join(unknown_options))
 
-    for section in result.keys():
-        section_config = {"filters": __BuildFilters(result[section])}
+    if __FILTER_MAP.keys() & section.keys():
+        filters = __BuildFilters(section)
+    else:
+        filters = default_filters
 
+    discard_older = section.get('discard_older', False)
+    if discard_older and not filters:
+        raise ValueError("`discard_older` is set but no filters configured, "
+                         "this would simply delete all snapshots for "
+                         f"'{name}'.")
+
+    return {
+        'filters': filters,
         # Must match the default config below
-        section_config['recursive'] = result[section].get('recursive', True)
-        section_config['ignore'] = result[section].get('ignore', False)
+        'recursive': section.get('recursive', True),
+        'ignore': section.get('ignore', False),
         # Snapshot this dataset itself even though it is not a pool (for
         # children of a pool that is snapshotted non-recursively).
-        section_config['snapshot'] = result[section].get('snapshot', False)
-        # Delete snapshots older than the last configured cutoff instead of
-        # keeping them (the default keeps them: "no policy set for very old
-        # snapshots").
-        section_config['discard_older'] = result[section].get(
-            'discard_older', False)
+        'snapshot': section.get('snapshot', False),
+        'discard_older': discard_older
+    }
 
-        result[section] = section_config
 
-    if "_default" not in result:
-        result.update(GetDefaultConfiguration())
+def ParseConfiguration(configFile):
+    config = toml.load(configFile)
+
+    default = __ParseSection(
+        '_default',
+        config.pop('_default', {}),
+        __DEFAULT_FILTERS)
+
+    result = {'_default': default}
+    for name, section in config.items():
+        result[name] = __ParseSection(name, section, default['filters'])
 
     return result
 
