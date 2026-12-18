@@ -25,14 +25,30 @@ __version__ = '1.4'
 
 def _get_files_for_vm(domainXml) -> list[pathlib.Path]:
     """Get the disks file names from the domain XML description."""
-    disks = root.findall("./devices/disk/source")
+    files = {}
 
-    files = []
-    for disk in disks:
-        if filename := disk.get('file'):
-            files.append(pathlib.Path(filename))
+    for disk in root.findall("./devices/disk"):
+        if disk.get("device") in {"floppy", "cdrom"}:
+            continue
 
-    return files
+        source = disk.find("source")
+        if source is None:
+            continue
+
+        filename = source.get("file")
+        if not filename:
+            raise ValueError(
+                f"Disk is not a file: {source.attrib}")
+
+        if disk.find("backingStore/source") is not None:
+            raise ValueError(f"File '{filename}' depends on a backing file")
+
+        path = pathlib.Path(filename)
+        if path.name in files:
+            raise ValueError(f"Found duplicated disk name: '{path.name}'")
+        files[path.name] = path
+
+    return list(files.values())
 
 
 def _compute_checksum(path: pathlib.Path) -> bytes:
@@ -77,10 +93,12 @@ def _backup_file(vm_name: str,
     destination_file = destination_dir / source_file.name
 
     if skip_copy_if_same:
-        hash_file = destination_file.with_suffix('.hash')
+        hash_file = destination_file.with_name(
+            destination_file.name + ".hash")
 
         destination_hash = None
-        if hash_file.exists():
+        # If the destination was deleted, the hash may be still lingering
+        if hash_file.exists() and destination_file.exists():
             destination_hash = hash_file.read_bytes()
 
         source_hash = _compute_checksum(source_file)
@@ -214,6 +232,11 @@ if __name__ == "__main__":
 
             root = ElementTree.fromstring(xml)
 
+            # Check first if we can back it up, if not, this will fail
+            files = []
+            if name.lower() not in skip_storage:
+                files = _get_files_for_vm(root)
+
             # If we skip storage, there's no point in shutting down the VM
             if dom.isActive() and name.lower() not in skip_storage:
                 restart_vm = True
@@ -223,12 +246,11 @@ if __name__ == "__main__":
                     # running disk
                     continue
 
-            if name.lower() not in skip_storage:
-                files = _get_files_for_vm(root)
-                for f in files:
-                    _backup_file(name, f, backup_directory,
-                                 skip_copy_if_same=config['skip_copy_if_same'])
-            else:
+            for f in files:
+                _backup_file(name, f, backup_directory,
+                             skip_copy_if_same=config['skip_copy_if_same'])
+
+            if not files:
                 syslog.syslog(syslog.LOG_INFO,
                               f'Skipping storage for VM "{name}"')
 
