@@ -156,6 +156,10 @@ if __name__ == "__main__":
     if domains is None:
         syslog.syslog(syslog.LOG_ERR, "Could not list domains")
 
+    # If _shutdown_vm fails, we put it here so we try to restart it eventually
+    # (assuming it did shut down, just not within the timeout)
+    timed_out_vms = []
+
     for dom in domains:
         name: str = dom.name()
 
@@ -173,7 +177,13 @@ if __name__ == "__main__":
 
         # If we skip storage, there's no point in shutting down the VM
         if dom.isActive() and name.lower() not in skip_storage:
-            restart_vm = _shutdown_vm(name, backup_timeout, dom)
+            if _shutdown_vm(name, backup_timeout, dom):
+                restart_vm = True
+            else:
+                timed_out_vms.append(dom)
+                # Skip the rest of the processing here so we don't backup a
+                # running disk
+                continue
 
         if name.lower() not in skip_storage:
             files = _get_files_for_vm(root)
@@ -193,3 +203,14 @@ if __name__ == "__main__":
         if restart_vm:
             syslog.syslog(syslog.LOG_INFO, 'Starting VM "{0}"'.format(name))
             dom.create()
+
+    for dom in timed_out_vms:
+        if not dom.isActive():
+            syslog.syslog(
+                syslog.LOG_WARNING,
+                f"Starting VM which timed out during shutdown: {dom.name()}")
+            dom.create()
+
+    # So an error appears in the logs
+    if timed_out_vms:
+        sys.exit(1)
