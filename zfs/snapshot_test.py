@@ -279,8 +279,8 @@ hourly = 2
 daily = 5
 
 [dozer]
-
-discard_older = yes
+daily = 0
+discard_older = true
 """.encode('utf-8')
     )
 
