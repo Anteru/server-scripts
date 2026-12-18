@@ -11,6 +11,7 @@ import argparse
 from datetime import datetime, timezone
 from contextlib import ContextDecorator
 import subprocess
+import sys
 
 try:
     import tomllib as toml
@@ -18,6 +19,18 @@ except ImportError:
     import tomli as toml
 
 __version__ = '1.0'
+
+
+def __safe_process_call(function, *args, **kwargs) -> bool:
+    """Calls `function` with arguments which calls subprocess somewhere.
+    On subprocess failures, prints the error before returning."""
+    try:
+        function(*args, **kwargs)
+        return True
+    except subprocess.CalledProcessError as e:
+        syslog.syslog(syslog.LOG_ERR, f"Command failed: {e}")
+
+    return False
 
 
 class syslog_context(ContextDecorator):
@@ -38,6 +51,9 @@ def _snapshot(args):
     else:
         config = zfs.snapshot.GetDefaultConfiguration()
 
+    failed = False
+    recursive_paths = set()
+
     for pool in zfs.GetPools():
         syslog.syslog(
             syslog.LOG_INFO,
@@ -56,9 +72,12 @@ def _snapshot(args):
 
         dt = datetime.now(timezone.utc)
         snapshot_name = dt.strftime('shadow_copy-%Y.%m.%d-%H.%M.%S')
-        zfs.CreateSnapshot(pool, snapshot_name,
-                           dryRun=args.dry_run,
-                           recursive=recursive)
+        if not __safe_process_call(zfs.CreateSnapshot, pool, snapshot_name,
+                                   dryRun=args.dry_run, recursive=recursive):
+            failed = True
+        else:
+            if recursive:
+                recursive_paths.add(pool)
 
     # Child datasets that opted in with `snapshot = true` (their pool is
     # snapshotted non-recursively, e.g. tank/foo under tank).
@@ -71,14 +90,24 @@ def _snapshot(args):
                 syslog.LOG_WARNING,
                 f'"{path}" has snapshot = true but is not a filesystem')
             continue
+
+        # This path starts with the same path as a path that is recursively
+        # adding all it's children, so it must be a child of it
+        if any(path.startswith(f'{p}/') for p in recursive_paths):
+            syslog.syslog(syslog.LOG_INFO,
+                          f"'{path}' is within a recursive snapshot, skipped")
+            continue
+
         syslog.syslog(syslog.LOG_INFO, f'Processing dataset "{path}"')
         dt = datetime.now(timezone.utc)
         snapshot_name = dt.strftime('shadow_copy-%Y.%m.%d-%H.%M.%S')
-        zfs.CreateSnapshot(path, snapshot_name,
-                           dryRun=args.dry_run,
-                           recursive=section['recursive'])
+        if not __safe_process_call(zfs.CreateSnapshot, path, snapshot_name,
+                                   dryRun=args.dry_run,
+                                   recursive=section['recursive']):
+            failed = True
 
     def filter_snapshots(path):
+        nonlocal failed
         snapshots = zfs.GetSnapshots(path, prefix='shadow_copy')
 
         if path in config:
@@ -96,15 +125,19 @@ def _snapshot(args):
                 discardOlder=config['_default']['discard_older'])
 
         for snapshot in obsoleteSnapshots:
-            zfs.DestroySnapshot(
-                snapshot.Path, snapshot.Name,
-                recursive=False, dryRun=args.dry_run)
+            if not __safe_process_call(zfs.DestroySnapshot, snapshot.Path,
+                                       snapshot.Name,
+                                       recursive=False, dryRun=args.dry_run):
+                failed = True
 
     for path in zfs.GetFilesystems():
         filter_snapshots(path)
 
     for path in zfs.GetVolumes():
         filter_snapshots(path)
+
+    if failed:
+        sys.exit(1)
 
 
 
