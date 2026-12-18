@@ -20,7 +20,7 @@ try:
 except ImportError:
     import tomli as toml
 
-__version__ = '1.5'
+__version__ = '1.6'
 
 
 def _get_files_for_vm(domainXml) -> list[pathlib.Path]:
@@ -49,6 +49,50 @@ def _get_files_for_vm(domainXml) -> list[pathlib.Path]:
         files[path.name] = path
 
     return list(files.values())
+
+
+def _get_nvram_file(root) -> pathlib.Path | None:
+    """Get the UEFI variable store from the domain XML description, if any."""
+    nvram = root.find('./os/nvram')
+    if nvram is None or not nvram.text:
+        return None
+
+    return pathlib.Path(nvram.text.strip())
+
+
+def _get_tpm_state_dir(root, sw_tpm_dir: pathlib.Path) -> pathlib.Path | None:
+    """Get the state directory of the emulated TPM from the domain XML
+    description if present."""
+    if root.find("./devices/tpm/backend[@type='emulator']") is None:
+        return None
+
+    if uuid := root.findtext('./uuid'):
+        return sw_tpm_dir / uuid.strip()
+
+    return None
+
+
+def _backup_firmware_state(vm_name: str,
+                           root,
+                           sw_tpm_dir: pathlib.Path,
+                           destination_dir: pathlib.Path):
+    """Backup the NVRAM file and the TPM state of a VM that is shut off."""
+    if nvram := _get_nvram_file(root):
+        syslog.syslog(
+            syslog.LOG_INFO,
+            'Backing up NVRAM "{0}" for VM "{1}"'.format(nvram, vm_name))
+
+        _copy_file(nvram, destination_dir / nvram.name)
+
+    if tpm_dir := _get_tpm_state_dir(root, sw_tpm_dir):
+        syslog.syslog(
+            syslog.LOG_INFO,
+            'Backing up TPM state "{0}" for VM "{1}"'.format(tpm_dir, vm_name))
+
+        destination = destination_dir / 'swtpm'
+        destination.mkdir(mode=0o700, exist_ok=True)
+        shutil.copytree(tpm_dir, destination, dirs_exist_ok=True,
+                        copy_function=lambda src, dst: _copy_file(pathlib.Path(src), pathlib.Path(dst)))
 
 
 def _compute_checksum(path: pathlib.Path) -> bytes:
@@ -184,7 +228,10 @@ if __name__ == "__main__":
         # turn out to be the same
         'skip_copy_if_same': True,
         # Exclude the following VMs
-        'exclude': []
+        'exclude': [],
+        # Path to libvirt's emulated TPM store. Contains one directory per
+        # domain UUID
+        'sw_tpm_dir': '/var/lib/libvirt/swtpm'
     }
 
     if args.config:
@@ -196,6 +243,7 @@ if __name__ == "__main__":
     ignore_list = set(map(str.lower, 
                           [e for e in config['exclude'] if not '*' in e]))
     ignore_patterns = [e for e in config['exclude'] if '*' in e]
+    sw_tpm_dir = pathlib.Path(config['sw_tpm_dir'])
 
     conn = libvirt.open("qemu:///system")
 
@@ -253,6 +301,9 @@ if __name__ == "__main__":
             if not files:
                 syslog.syslog(syslog.LOG_INFO,
                               f'Skipping storage for VM "{name}"')
+            else:
+                _backup_firmware_state(name, root, sw_tpm_dir,
+                                       backup_directory)
 
             syslog.syslog(
                 syslog.LOG_INFO,
